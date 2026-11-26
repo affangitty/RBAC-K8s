@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-hardened
+  labels:
+    app: nginx-hardened
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nginx-hardened
+  template:
+    metadata:
+      labels:
+        app: nginx-hardened
+    spec:
+      securityContext:
+        runAsNonRoot: true                 # 1
+        runAsUser: 101                     # 2  (nginx user in the unprivileged image)
+        seccompProfile:
+          type: RuntimeDefault             # 3
+      containers:
+        - name: nginx
+          image: public.ecr.aws/nginx/nginx-unprivileged:latest
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false  # 4
+            readOnlyRootFilesystem: true     # 5
+            capabilities:
+              drop: ["ALL"]                  # 6
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          # nginx writes its pid and temp files here; the root fs is read-only
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: cache
+              mountPath: /var/cache/nginx
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginx-hardened
+  labels:
+    app: nginx-hardened
+spec:
+  selector:
+    app: nginx-hardened
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080

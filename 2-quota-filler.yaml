@@ -1,0 +1,27 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quota-filler
+  labels:
+    app: quota-filler
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: quota-filler
+  template:
+    metadata:
+      labels:
+        app: quota-filler
+    spec:
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.9
+          # tiny so the pods count (20) is the limit that trips, not cpu/memory
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              cpu: 10m
+              memory: 16Mi

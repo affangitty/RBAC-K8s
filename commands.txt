@@ -1,0 +1,106 @@
+
+export AWS_PROFILE=training
+aws sso login --profile training
+aws eks update-kubeconfig --name training-k8s --region us-east-1
+kubectl config set-context --current --namespace=amulla
+kubectl auth whoami
+
+Task 1 : Quotas and LimitRanges
+
+kubectl get resourcequota,limitrange
+kubectl describe resourcequota trainee-quota      # pods 14/20, limits.cpu 3900m/8, limits.memory 3328Mi/8Gi
+kubectl describe limitrange trainee-defaults      # default request cpu 50m / mem 64Mi, default limit cpu 250m / mem 256Mi
+
+# pod with no resources block -> LimitRange fills in the defaults
+kubectl apply -f 1-no-resources-pod.yaml
+kubectl wait --for=condition=Ready pod/no-resources --timeout=90s
+kubectl get pod no-resources -o jsonpath='{.spec.containers[0].resources}{"\n"}'
+# {"limits":{"cpu":"250m","memory":"256Mi"},"requests":{"cpu":"50m","memory":"64Mi"}}
+kubectl get pod no-resources -o jsonpath='{.metadata.annotations.kubernetes\.io/limit-ranger}{"\n"}'
+# LimitRanger plugin set: cpu, memory request for container nginx; cpu, memory limit for container nginx
+
+# tiny pause pods, scale past the 20 pod quota
+kubectl apply -f 2-quota-filler.yaml
+kubectl rollout status deploy/quota-filler --timeout=90s
+kubectl scale deploy/quota-filler --replicas=25
+kubectl get deploy quota-filler                                  # 4/25, stuck
+kubectl describe resourcequota trainee-quota | grep pods         # pods 20 20
+kubectl describe rs -l app=quota-filler | sed -n '/Events/,$p'
+# Warning FailedCreate ... exceeded quota: trainee-quota, requested: pods=1, used: pods=20, limited: pods=20
+
+kubectl delete -f 2-quota-filler.yaml -f 1-no-resources-pod.yaml
+
+Task 2 : RBAC with ServiceAccounts
+
+kubectl apply -f 3-reader-sa.yaml -f 4-pod-reader-role.yaml -f 5-reader-rolebinding.yaml
+kubectl get sa,role,rolebinding
+
+T=$(kubectl create token reader)
+kubectl --token=$T auth whoami                     # system:serviceaccount:amulla:reader
+
+kubectl --token=$T auth can-i list pods            # yes
+kubectl --token=$T auth can-i watch pods           # yes
+kubectl --token=$T auth can-i delete pods          # no
+kubectl --token=$T get pods                        # works
+
+kubectl --token=$T auth can-i list secrets         # no
+kubectl --token=$T get secrets                     # Forbidden: cannot list resource "secrets" in namespace "amulla"
+
+kubectl --token=$T auth can-i list pods -n default # no, RoleBinding only covers amulla
+kubectl --token=$T get pods -n default             # Forbidden
+
+kubectl --token=$T auth can-i --list               # only pods [get list watch] + self-review / discovery URLs
+kubectl auth can-i --list                          # me: deployments, pods, secrets, roles, rolebindings, pods/exec, ... (trainees group)
+kubectl auth can-i list secrets                    # yes for me
+
+Task 3 : Pod Security Admission
+
+# warn + audit restricted on the namespace (warn only, nothing blocked)
+kubectl label ns amulla pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted --overwrite
+kubectl get ns amulla --show-labels
+
+# all trainee namespaces (label training/owner)
+kubectl get ns -l training/owner -L pod-security.kubernetes.io/warn,pod-security.kubernetes.io/audit
+kubectl label ns -l training/owner pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted --overwrite
+
+
+# plain nginx -> warning lists what restricted needs, pod still runs
+kubectl apply -f 6-nginx-plain.yaml
+# Warning: would violate PodSecurity "restricted:latest":
+#   allowPrivilegeEscalation != false, unrestricted capabilities (drop ALL),
+#   runAsNonRoot != true, seccompProfile (RuntimeDefault or Localhost)
+kubectl get pods -l app=nginx-plain                # Running
+
+# what enforce=restricted would block (server dry run, nothing changed)
+kubectl label ns amulla pod-security.kubernetes.io/enforce=restricted --dry-run=server --overwrite
+# existing pods violate ... backend-... (and 14 other pods)
+
+# fix: nginx-unprivileged on 8080 + 6 securityContext settings
+# runAsNonRoot, runAsUser 101, seccompProfile RuntimeDefault,
+# allowPrivilegeEscalation false, readOnlyRootFilesystem true, capabilities drop ALL
+# emptyDir on /tmp and /var/cache/nginx since root fs is read-only
+kubectl apply -f 7-nginx-hardened.yaml             # no warning
+
+kubectl delete -f 6-nginx-plain.yaml
+
+Task 4 : Harden and prove it
+
+kubectl rollout status deploy/nginx-hardened --timeout=120s
+kubectl get pods -l app=nginx-hardened             # 1/1 Running
+kubectl logs deploy/nginx-hardened | tail -3       # start worker processes
+
+POD=$(kubectl get pod -l app=nginx-hardened -o jsonpath='{.items[0].metadata.name}')
+
+kubectl exec $POD -- id                            # uid=101(nginx) gid=101(nginx) groups=101(nginx)
+kubectl exec $POD -- touch /x                      # touch: cannot touch '/x': Read-only file system
+kubectl exec $POD -- touch /tmp/x                  # works, /tmp is an emptyDir
+kubectl exec $POD -- curl -s localhost:8080 | grep '<title>'   # Welcome to nginx!
+
+kubectl exec $POD -- grep -E 'CapEff|NoNewPrivs|Seccomp:' /proc/1/status
+# CapEff 0000000000000000 (no capabilities), NoNewPrivs 1, Seccomp 2 (RuntimeDefault)
+
+kubectl get pod $POD -o jsonpath='{.spec.securityContext}{"\n"}{.spec.containers[0].securityContext}{"\n"}'
+
+
+# kubectl delete -f 7-nginx-hardened.yaml
+# kubectl delete -f 5-reader-rolebinding.yaml -f 4-pod-reader-role.yaml -f 3-reader-sa.yaml
